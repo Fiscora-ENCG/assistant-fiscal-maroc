@@ -1,0 +1,15 @@
+DÉMARRAGE SIMPLE (WINDOWS)
+
+1. Installez Python 3.11 ou 3.12 : https://www.python.org/downloads/
+   Pendant l'installation, cochez "Add Python to PATH".
+2. Décompressez le dossier assistant_fiscal_maroc.
+3. Ouvrez le dossier, cliquez dans la barre d'adresse de l'Explorateur,
+   tapez cmd puis appuyez sur Entrée.
+4. Copiez-collez :
+   python -m pip install -r requirements.txt
+5. Quand l'installation est terminée, copiez-collez :
+   python -m streamlit run app.py
+6. Une page web s'ouvrira. Ajoutez votre clé Groq dans la barre latérale,
+   puis importez les PDF fiscaux officiels.
+
+Si vous n'avez pas d'ordinateur, dites-le-moi : on utilisera une méthode cloud.
