@@ -2,6 +2,7 @@ import os
 import re
 import hashlib
 from pathlib import Path
+DOCS_DIR = Path(__file__).parent / "data" / "documents"
 from typing import List, Dict
 
 import fitz  # PyMuPDF
@@ -90,6 +91,40 @@ def extract_pdf(uploaded_file, title: str, category: str, year: str):
                 })
     return pages
 
+def load_saved_pdfs():
+    all_records = []
+    file_names = []
+
+    if not DOCS_DIR.exists():
+        return all_records, file_names
+
+    for pdf_path in DOCS_DIR.glob("*.pdf"):
+        try:
+            with open(pdf_path, "rb") as f:
+                raw = f.read()
+
+            class SavedPDF:
+                name = pdf_path.name
+
+                def getvalue(self):
+                    return raw
+
+            records = extract_pdf(
+                SavedPDF(),
+                pdf_path.name,
+                "Autre",
+                "2026"
+            )
+
+            all_records.extend(records)
+            if records:
+                file_names.append(pdf_path.name)
+
+        except Exception as exc:
+            st.warning(f"Impossible de charger {pdf_path.name} : {exc}")
+
+    return all_records, file_names
+
 def build_index(records, model):
     texts = [r["text"] for r in records]
     vectors = model.encode(texts, convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False)
@@ -167,6 +202,24 @@ if "indexed_files" not in st.session_state:
     st.session_state.indexed_files = set()
 if "chat" not in st.session_state:
     st.session_state.chat = []
+# Chargement automatique des documents sauvegardes
+if not st.session_state.records and DOCS_DIR.exists():
+    with st.spinner("Chargement automatique des documents fiscaux..."):
+        saved_records, saved_files = load_saved_pdfs()
+
+        if saved_records:
+            model = load_embedding_model()
+            idx, _ = build_index(saved_records, model)
+
+            st.session_state.records = saved_records
+            st.session_state.index = idx
+            st.session_state.indexed_files = set(saved_files)
+
+            st.success(
+                f"Documents charges automatiquement : "
+                f"{len(saved_files)} fichier(s), "
+                f"{len(saved_records)} passages."
+            )
 
 if st.button("Créer / actualiser la base documentaire", type="primary", disabled=not uploads):
     all_records = []
