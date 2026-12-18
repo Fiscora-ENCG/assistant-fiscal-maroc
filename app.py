@@ -2,7 +2,6 @@ import os
 import re
 import hashlib
 from pathlib import Path
-DOCS_DIR = Path(__file__).parent / "data" / "documents"
 from typing import List, Dict
 
 import fitz  # PyMuPDF
@@ -13,6 +12,7 @@ from sentence_transformers import SentenceTransformer
 from groq import Groq
 
 APP_TITLE = "Assistant Fiscal Maroc"
+DOCS_DIR = Path(__file__).parent / "data" / "documents"
 EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 CHUNK_SIZE = 1100
 CHUNK_OVERLAP = 180
@@ -40,15 +40,18 @@ Contexte documentaire :
 {context}
 """
 
+
 @st.cache_resource(show_spinner="Chargement du modèle de recherche...")
 def load_embedding_model():
     return SentenceTransformer(EMBEDDING_MODEL)
+
 
 def clean_text(text: str) -> str:
     text = text.replace("\x00", " ")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
 
 def split_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP):
     text = clean_text(text)
@@ -70,8 +73,11 @@ def split_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVE
         start = max(end - overlap, start + 1)
     return chunks
 
-def extract_pdf(uploaded_file, title: str, category: str, year: str):
-    raw = uploaded_file.getvalue()
+
+# Cache l'extraction par contenu exact du PDF : évite de relire et découper
+# les mêmes fichiers à chaque rerun Streamlit.
+@st.cache_data(show_spinner=False)
+def extract_pdf_bytes(raw: bytes, title: str, category: str, year: str):
     digest = hashlib.sha256(raw).hexdigest()[:12]
     pages = []
     with fitz.open(stream=raw, filetype="pdf") as pdf:
@@ -91,6 +97,11 @@ def extract_pdf(uploaded_file, title: str, category: str, year: str):
                 })
     return pages
 
+
+def extract_pdf(uploaded_file, title: str, category: str, year: str):
+    return extract_pdf_bytes(uploaded_file.getvalue(), title, category, year)
+
+
 def load_saved_pdfs():
     all_records = []
     file_names = []
@@ -98,50 +109,44 @@ def load_saved_pdfs():
     if not DOCS_DIR.exists():
         return all_records, file_names
 
-    for pdf_path in DOCS_DIR.glob("*.pdf"):
+    pdf_paths = sorted(DOCS_DIR.glob("*.pdf"))
+    if not pdf_paths:
+        return all_records, file_names
+
+    progress = st.progress(0, text="Lecture des documents fiscaux...")
+    for file_number, pdf_path in enumerate(pdf_paths, start=1):
         try:
-            with open(pdf_path, "rb") as f:
-                raw = f.read()
-
-            class SavedPDF:
-                name = pdf_path.name
-
-                def getvalue(self):
-                    return raw
-
-            records = extract_pdf(
-                SavedPDF(),
-                pdf_path.name,
-                "Autre",
-                "2026"
-            )
-
+            raw = pdf_path.read_bytes()
+            records = extract_pdf_bytes(raw, pdf_path.name, "Autre", "2026")
             all_records.extend(records)
             if records:
                 file_names.append(pdf_path.name)
-
         except Exception as exc:
             st.warning(f"Impossible de charger {pdf_path.name} : {exc}")
-
+        progress.progress(
+            file_number / len(pdf_paths),
+            text=f"Lecture des PDF : {file_number}/{len(pdf_paths)}"
+        )
+    progress.empty()
     return all_records, file_names
 
-@st.cache_resource(show_spinner="Création de l'index de recherche...")
-def build_index(records, _model):
-    texts = [r["text"] for r in records]
 
+# Le tuple des textes sert de clé de cache. Le modèle est exclu du hash
+# car il est déjà partagé par load_embedding_model().
+@st.cache_resource(show_spinner="Calcul des vecteurs et création de l'index...")
+def build_index(texts: tuple, _model):
     vectors = _model.encode(
-        texts,
+        list(texts),
         batch_size=32,
         convert_to_numpy=True,
         normalize_embeddings=True,
         show_progress_bar=True
     )
-
     vectors = np.asarray(vectors, dtype="float32")
     index = faiss.IndexFlatIP(vectors.shape[1])
     index.add(vectors)
+    return index
 
-    return index, vectors
 
 def retrieve(question, records, index, model, k=TOP_K):
     q = model.encode([question], convert_to_numpy=True, normalize_embeddings=True)
@@ -156,12 +161,17 @@ def retrieve(question, records, index, model, k=TOP_K):
         found.append(item)
     return found
 
+
 def make_context(passages):
     blocks = []
     for i, p in enumerate(passages, start=1):
-        ref = f"[Source {i}: {p['source']} | Catégorie: {p['category']} | Année/version indiquée: {p['year']} | Page: {p['page']}]"
+        ref = (
+            f"[Source {i}: {p['source']} | Catégorie: {p['category']} | "
+            f"Année/version indiquée: {p['year']} | Page: {p['page']}]"
+        )
         blocks.append(ref + "\n" + p["text"])
     return "\n\n---\n\n".join(blocks)
+
 
 def answer_question(question, passages, api_key, model_name):
     client = Groq(api_key=api_key)
@@ -176,6 +186,7 @@ def answer_question(question, passages, api_key, model_name):
     )
     return response.choices[0].message.content
 
+
 st.title("⚖️ Assistant Fiscal Maroc")
 st.caption("Prototype RAG — recherche dans vos documents fiscaux avant de formuler une réponse.")
 
@@ -185,12 +196,19 @@ with st.sidebar:
     model_name = st.text_input("Modèle Groq", value="openai/gpt-oss-120b")
     st.divider()
     st.markdown("**Périmètre documentaire**")
-    st.caption("TVA · IS · IR · droits d'enregistrement et de timbre · fiscalité locale · procédures fiscales · lois de finances")
+    st.caption(
+        "TVA · IS · IR · droits d'enregistrement et de timbre · "
+        "fiscalité locale · procédures fiscales · lois de finances"
+    )
     st.warning("Prototype pédagogique : vérifiez toujours les textes officiels et leur date d'application.")
 
-st.subheader("1. Constituer la base documentaire")
-st.write("Ajoutez les PDF officiels que l'assistant devra consulter. Renseignez leur catégorie et leur année/version.")
-uploads = st.file_uploader("Importer des documents PDF", type=["pdf"], accept_multiple_files=True)
+st.subheader("1. Base documentaire")
+st.write("Les PDF présents dans le dossier data/documents sont chargés automatiquement.")
+uploads = st.file_uploader(
+    "Importer d'autres documents PDF (facultatif)",
+    type=["pdf"],
+    accept_multiple_files=True
+)
 
 col1, col2, col3 = st.columns(3)
 with col1:
@@ -212,24 +230,27 @@ if "indexed_files" not in st.session_state:
     st.session_state.indexed_files = set()
 if "chat" not in st.session_state:
     st.session_state.chat = []
-# Chargement automatique des documents sauvegardes
+
+# Chargement automatique des PDF du dépôt.
 if not st.session_state.records and DOCS_DIR.exists():
     with st.spinner("Chargement automatique des documents fiscaux..."):
         saved_records, saved_files = load_saved_pdfs()
 
         if saved_records:
             model = load_embedding_model()
-            idx, _ = build_index(saved_records, model)
+            texts = tuple(record["text"] for record in saved_records)
+            idx = build_index(texts, model)
 
             st.session_state.records = saved_records
             st.session_state.index = idx
             st.session_state.indexed_files = set(saved_files)
 
             st.success(
-                f"Documents charges automatiquement : "
-                f"{len(saved_files)} fichier(s), "
+                f"Documents chargés : {len(saved_files)} fichier(s), "
                 f"{len(saved_records)} passages."
             )
+        else:
+            st.warning("Aucun texte exploitable trouvé dans data/documents.")
 
 if st.button("Créer / actualiser la base documentaire", type="primary", disabled=not uploads):
     all_records = []
@@ -238,68 +259,98 @@ if st.button("Créer / actualiser la base documentaire", type="primary", disable
         for file in uploads:
             title = doc_title_override.strip() or file.name
             try:
-                records = extract_pdf(file, title, doc_category, doc_year.strip() or "Non précisée")
+                records = extract_pdf(
+                    file, title, doc_category, doc_year.strip() or "Non précisée"
+                )
                 all_records.extend(records)
                 file_names.append(file.name)
             except Exception as exc:
                 st.error(f"Impossible de lire {file.name} : {exc}")
+
         if all_records:
             model = load_embedding_model()
-            idx, _ = build_index(all_records, model)
+            texts = tuple(record["text"] for record in all_records)
+            idx = build_index(texts, model)
             st.session_state.records = all_records
             st.session_state.index = idx
             st.session_state.indexed_files = set(file_names)
             st.session_state.chat = []
-            st.success(f"Base créée : {len(file_names)} fichier(s), {len(all_records)} passages indexés.")
+            st.success(
+                f"Base créée : {len(file_names)} fichier(s), "
+                f"{len(all_records)} passages indexés."
+            )
         else:
-            st.error("Aucun texte exploitable n'a été extrait. Vérifiez que les PDF contiennent du texte sélectionnable.")
+            st.error(
+                "Aucun texte exploitable n'a été extrait. Vérifiez que les PDF "
+                "contiennent du texte sélectionnable."
+            )
 
 if st.session_state.records:
-    st.success(f"Base active : {len(st.session_state.records)} passages provenant de {len(st.session_state.indexed_files)} fichier(s).")
+    st.success(
+        f"Base active : {len(st.session_state.records)} passages provenant de "
+        f"{len(st.session_state.indexed_files)} fichier(s)."
+    )
     with st.expander("Voir les documents indexés"):
         for name in sorted(st.session_state.indexed_files):
             st.write("• " + name)
 
 st.divider()
 st.subheader("2. Poser une question fiscale")
+
 if not st.session_state.records:
-    st.info("Commencez par importer au moins un document fiscal PDF et créer la base documentaire.")
+    st.info("Les documents fiscaux sont en cours de chargement ou aucun PDF n'est disponible.")
 else:
     for item in st.session_state.chat:
         with st.chat_message(item["role"]):
             st.markdown(item["content"])
-    question = st.chat_input("Ex. Quelles sont les conditions de déduction de la TVA selon les documents chargés ?")
+
+    question = st.chat_input(
+        "Ex. Quelles sont les conditions de déduction de la TVA selon les documents chargés ?"
+    )
     if question:
         st.session_state.chat.append({"role": "user", "content": question})
         with st.chat_message("user"):
             st.markdown(question)
+
         with st.chat_message("assistant"):
             if not groq_key:
-                st.error("Ajoutez votre clé API Groq dans la barre latérale pour activer la génération de réponses.")
+                st.error("La clé GROQ_API_KEY n'est pas configurée dans les Secrets Streamlit.")
             else:
                 with st.spinner("Recherche des passages pertinents et préparation de la réponse..."):
                     try:
                         model = load_embedding_model()
-                        passages = retrieve(question, st.session_state.records, st.session_state.index, model)
+                        passages = retrieve(
+                            question, st.session_state.records,
+                            st.session_state.index, model
+                        )
                         if not passages:
                             response = "Je n'ai pas trouvé de passage pertinent dans les documents chargés."
                         else:
-                            response = answer_question(question, passages, groq_key, model_name)
+                            response = answer_question(
+                                question, passages, groq_key, model_name
+                            )
                             with st.expander("Sources documentaires retrouvées"):
                                 for i, p in enumerate(passages, start=1):
-                                    st.markdown(f"**Source {i} — {p['source']}** · {p['category']} · {p['year']} · page {p['page']} · pertinence {p['score']:.3f}")
+                                    st.markdown(
+                                        f"**Source {i} — {p['source']}** · "
+                                        f"{p['category']} · {p['year']} · page {p['page']} · "
+                                        f"pertinence {p['score']:.3f}"
+                                    )
                                     st.write(p["text"])
+
                         st.markdown(response)
-                        st.session_state.chat.append({"role": "assistant", "content": response})
+                        st.session_state.chat.append(
+                            {"role": "assistant", "content": response}
+                        )
                     except Exception as exc:
                         st.error(f"Une erreur est survenue : {exc}")
 
 st.divider()
 with st.expander("Limites importantes de cette première version"):
     st.markdown("""
-- Les documents ne sont pas fournis automatiquement : vous devez importer des sources officielles.
+- Les PDF du dépôt sont chargés automatiquement depuis `data/documents`.
 - Le texte extrait des PDF scannés peut nécessiter un OCR ; cette version privilégie les PDF contenant du texte sélectionnable.
-- L'année saisie lors de l'import est une métadonnée déclarative, pas une vérification juridique automatique.
+- L'année indiquée dans les métadonnées est déclarative, pas une vérification juridique automatique.
 - Le moteur retrouve des passages par similarité ; il faut contrôler les sources et la version applicable.
 - Les calculs fiscaux automatisés ne sont pas encore activés dans cette première version.
 """)
