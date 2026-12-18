@@ -125,12 +125,22 @@ def load_saved_pdfs():
 
     return all_records, file_names
 
-def build_index(records, model):
+@st.cache_resource(show_spinner="Création de l'index de recherche...")
+def build_index(records, _model):
     texts = [r["text"] for r in records]
-    vectors = model.encode(texts, convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False)
+
+    vectors = _model.encode(
+        texts,
+        batch_size=32,
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+        show_progress_bar=True
+    )
+
     vectors = np.asarray(vectors, dtype="float32")
     index = faiss.IndexFlatIP(vectors.shape[1])
     index.add(vectors)
+
     return index, vectors
 
 def retrieve(question, records, index, model, k=TOP_K):
