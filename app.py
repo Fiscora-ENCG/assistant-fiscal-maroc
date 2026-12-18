@@ -171,7 +171,7 @@ st.caption("Prototype RAG — recherche dans vos documents fiscaux avant de form
 
 with st.sidebar:
     st.header("Configuration")
-    groq_key = st.text_input("Clé API Groq", type="password", help="Collez votre clé personnelle. Ne la partagez jamais.")
+    groq_key = st.secrets.get("GROQ_API_KEY", "")
     model_name = st.text_input("Modèle Groq", value="openai/gpt-oss-120b")
     st.divider()
     st.markdown("**Périmètre documentaire**")
